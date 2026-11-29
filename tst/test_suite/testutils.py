@@ -42,11 +42,9 @@ def run_command(command: List[str], text: bool = False, timeout: float = None) -
     Args:
         command (list): The command to execute as a list of strings.
         text (bool): Whether to treat output and errors as text (default: False).
-        timeout (float): Optional wall-clock limit in seconds. Without one, a test that
-            drives a failure path can hang the whole suite forever if the failure ever
-            becomes rank-partial: the surviving ranks block in the next MPI collective
-            and communicate() never returns. Default None preserves the previous
-            behaviour for every existing caller.
+        timeout (float): Optional wall-clock limit in seconds, so a test that drives a
+            failure path cannot hang the suite if the failure becomes rank-partial.
+            Default None preserves the behaviour of every existing caller.
 
     Returns:
         bool: True if the command executed successfully, False otherwise.

@@ -4,6 +4,10 @@
 # Licensed under the 3-clause BSD License (the "LICENSE")
 #=========================================================================================
 
+# Kokkos 4.7.2's ARM SVE setup calls this command without loading its module.
+# Load it here so Vista builds do not depend on a campaign-side CMake script.
+include(CheckIncludeFileCXX)
+
 # list of files to be compiled into executable name
 add_executable(
     athena
@@ -121,6 +125,7 @@ add_executable(
         particles/particles.cpp
         particles/particles_amr.cpp
         particles/particles_pushers.cpp
+        particles/session011_diagnostics.cpp
         particles/particles_tasks.cpp
         particles/particles_newdt.cpp
         particles/particles_debug.cpp

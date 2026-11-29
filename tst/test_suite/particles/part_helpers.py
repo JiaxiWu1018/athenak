@@ -39,16 +39,15 @@ def rank_counts(requested):
     return [count for count in requested if count <= available]
 
 
-ABORT_TIMEOUT = 600.0   # a run that is supposed to abort must not be able to hang CI
+ABORT_TIMEOUT = 600.0   # a run expected to abort must not be able to hang CI
 
 
 def run_args(args, threads=1, expect_failure=False):
     """Run Athena with arbitrary CLI arguments and return this command's log output.
 
-    ``expect_failure`` inverts the exit-status assertion, for regressions whose whole
-    point is that the code must refuse to continue (a fatal diagnostic). The log is
-    returned either way so the caller can assert on the message itself -- a nonzero exit
-    alone would also be satisfied by an unrelated crash.
+    ``expect_failure`` inverts the exit-status assertion, for regressions whose point is
+    that the code must refuse to continue. The log is returned either way so the caller
+    can assert on the message: a nonzero exit alone would also match an unrelated crash.
     """
     command = ["mpirun", "-np", str(threads), "./athena"] + list(args)
     start = (
