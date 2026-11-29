@@ -62,6 +62,14 @@ class CompactObjectTracker {
   inline Real GetMass() const {
     return mass;
   }
+  inline int DiagnosticSource() const { return track_source; }
+  inline Real DiagnosticCoreMass() const { return core_rest_mass; }
+  inline Real DiagnosticLapse() const { return lapse_min; }
+  inline bool DiagnosticLive() const {
+    return Kokkos::isfinite(pos[0]) && Kokkos::isfinite(pos[1]) && Kokkos::isfinite(pos[2])
+        && (mode != ParticleLapse || (Kokkos::isfinite(lapse_min)
+            && (core_count > 0 || horizon_tracking)));
+  }
   //! Check whether the tracked object is a black hole
   inline bool IsBlackHole() const {
     return type == BlackHole;

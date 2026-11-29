@@ -23,8 +23,10 @@
 #include "hydro/hydro.hpp"
 #include "mhd/mhd.hpp"
 #include "z4c/z4c.hpp"
+#include "z4c/frozen_ah_checks.hpp"
 #include "dyn_grmhd/dyn_grmhd.hpp"
 #include "particles/particles.hpp"
+#include "particles/gi_diagnostics.hpp"
 #include "ion-neutral/ion-neutral.hpp"
 #include "radiation/radiation.hpp"
 #include "driver.hpp"
@@ -502,11 +504,6 @@ void Driver::Initialize(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool re
     pmesh->NewTimeStep(tlim);
     RefreshSTSCycleState(pmesh);
 
-    // compute conserved particle energy (IPEN) once so it is valid for the initial output
-    if (ppart != nullptr) {
-      (void) ppart->EnergyCalculation(this, 1);
-    }
-
     // Restart-file state holds physical cells only, so ghost-dependent particle data
     // must be re-derived after the Step-1 exchange. For live Z4c, refresh ADM and the
     // GR-pusher snapshots from the exchanged Z4c state. On fresh starts these copies
@@ -521,11 +518,23 @@ void Driver::Initialize(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool re
       }
     }
 
+    // IPEN is a derived diagnostic, not a pusher/deposition input. Refresh only
+    // after rebuilding ADM from exchanged restart fields so initial diagnostics
+    // never interpolate an uninitialized or pre-exchange metric.
+    if (ppart != nullptr) {
+      (void) ppart->EnergyCalculation(this, 1);
+    }
+
     // Tmunu is derived state and is not stored in restarts. Seed it after the initial
     // ghost exchange so cycle 1 and the initial output consume a valid deposit.
     if (ppart != nullptr && ppart->feedback) {
       (void) ppart->SetPrtclTmunu(this, 1);
     }
+  }
+
+  if (ppart && pin->GetOrAddBoolean("gi_diagnostics", "enabled", false)) {
+    ppart->gi_diagnostics = std::make_unique<particles::GiDiagnostics>(pmesh->pmb_pack,pin);
+    ppart->gi_diagnostics->Sample(true);
   }
 
   //---- Step 3.  Cycle through output Types and load data / write files.
@@ -570,6 +579,16 @@ void Driver::Initialize(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool re
 //! performs outputs. Updates counters like (ncycle, time, etc.)
 
 void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool wdflag) {
+  const int frozen_checks = pin->GetOrAddInteger("diagnostic_checks", "frozen_ah_searches", 0);
+  if (frozen_checks > 0) {
+    if (pmesh->pmb_pack->ppart) {
+      pmesh->nprtcl_initial = pmesh->nprtcl_total;
+      for (int k=0; k<NPRTCL_DEATH_REASON; ++k)
+        pmesh->nprtcl_initial += pmesh->nprtcl_destroyed_cum[k];
+    }
+    FrozenAhChecks(pmesh, pin, frozen_checks);
+    return;
+  }
   if (global_variable::my_rank == 0) {
     std::cout << "\nSetup complete, executing task list(s)...\n" << std::endl;
   }
@@ -627,6 +646,9 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool wdfla
         EndSTSSweep();
       }
 
+      if (pmesh->pmb_pack->ppart && pmesh->pmb_pack->ppart->gi_diagnostics)
+        pmesh->pmb_pack->ppart->gi_diagnostics->BeforeStep();
+
       // Execute TaskLists
       // Work before time integrator indicated by "0" in stage
       ExecuteTaskList(pmesh, "before_timeintegrator", 0);
@@ -678,6 +700,11 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool wdfla
             static_cast<float>(pmesh->nmb_total);
       }
 
+      if (pmesh->pmb_pack->ppart && pmesh->pmb_pack->ppart->gi_diagnostics) {
+        pmesh->pmb_pack->ppart->gi_diagnostics->Milestones(pout);
+        pmesh->pmb_pack->ppart->gi_diagnostics->Sample();
+      }
+
       // Test for/make outputs
       for (auto &out : pout->pout_list) {
         // compare at floating point (32-bit) precision to reduce effect of round off
@@ -715,6 +742,8 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout, bool wdfla
 
 void Driver::Finalize(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
   if (pmesh->pmb_pack->ppart != nullptr) { pmesh->pmb_pack->ppart->OrbitWrite(true); }
+  if (pmesh->pmb_pack->ppart && pmesh->pmb_pack->ppart->gi_diagnostics)
+    pmesh->pmb_pack->ppart->gi_diagnostics->Sample(true);
   // cycle through output Types and load data / write files
   //  This design allows for asynchronous outputs to implemented in the future.
   for (auto &out : pout->pout_list) {

@@ -161,10 +161,8 @@ FastFlow::FastFlow(MeshBlockPack *pmbp, ParameterInput *pin, int n):
   Kokkos::realloc(a0_surf, lmax1);
   Kokkos::realloc(ac_surf, lmpoints);
   Kokkos::realloc(as_surf, lmpoints);
-  Kokkos::realloc(a0_guess, lmax1);
-  Kokkos::realloc(ac_guess, lmpoints);
-  Kokkos::realloc(as_guess, lmpoints);
-  if (persist_surface_shape && pin->GetOrAddBoolean(
+  if (persist_surface_shape && !pin->DoesParameterExist(
+      "fastflow", "search_state_valid_" + n_str) && pin->GetOrAddBoolean(
       "fastflow", "surface_state_valid_" + n_str, false)) {
     if (pin->GetOrAddInteger("fastflow", "surface_state_lmax_" + n_str, lmax) != lmax) {
       throw std::runtime_error("Warm-surface lmax differs from current finder");
@@ -186,11 +184,48 @@ FastFlow::FastFlow(MeshBlockPack *pmbp, ParameterInput *pin, int n):
     as_surf.template modify<HostMemSpace>();
     as_surf.template sync<DevExeSpace>();
     restart_surface_guess_valid = true;
-    Kokkos::deep_copy(a0_guess.h_view, a0_surf.h_view);
-    Kokkos::deep_copy(ac_guess.h_view, ac_surf.h_view);
-    Kokkos::deep_copy(as_guess.h_view, as_surf.h_view);
-    search_guess_valid = true;
   }
+  // Restore a provisional seed separately from consumer publication. Legacy accepted
+  // shapes remain supported as guesses, never as measurements in a new process.
+  Kokkos::realloc(a0_search, lmax1);
+  Kokkos::realloc(ac_search, lmpoints);
+  Kokkos::realloc(as_search, lmpoints);
+  const bool has_search_record = pin->DoesParameterExist("fastflow", "search_state_valid_" + n_str);
+  const bool have_search = persist_surface_shape && pin->GetOrAddBoolean(
+      "fastflow", "search_state_valid_" + n_str, false);
+  if (have_search && pin->GetOrAddInteger(
+      "fastflow", "search_state_lmax_" + n_str, lmax) == lmax) {
+    search_surface_valid = true;
+    for (int l=0; l<lmax1; ++l) {
+      a0_search.h_view(l) = pin->GetReal("fastflow", "search_state_a0_" + n_str
+                                        + "_" + std::to_string(l));
+      search_surface_valid &= std::isfinite(a0_search.h_view(l));
+    }
+    for (int lm=0; lm<lmpoints; ++lm) {
+      ac_search.h_view(lm) = pin->GetReal("fastflow", "search_state_ac_" + n_str
+                                         + "_" + std::to_string(lm));
+      as_search.h_view(lm) = pin->GetReal("fastflow", "search_state_as_" + n_str
+                                         + "_" + std::to_string(lm));
+      search_surface_valid &= std::isfinite(ac_search.h_view(lm))
+                           && std::isfinite(as_search.h_view(lm));
+    }
+    for (int a=0; a<3; ++a) {
+      search_center[a] = pin->GetReal("fastflow", "search_state_center_" + n_str
+                                      + "_" + std::to_string(a));
+      search_surface_valid &= std::isfinite(search_center[a]);
+    }
+    search_surface_valid &= a0_search.h_view(0) > 0.0;
+  } else if (!has_search_record && restart_surface_guess_valid) {
+    Kokkos::deep_copy(a0_search.h_view, a0_surf.h_view);
+    Kokkos::deep_copy(ac_search.h_view, ac_surf.h_view);
+    Kokkos::deep_copy(as_search.h_view, as_surf.h_view);
+    search_surface_valid = a0_search.h_view(0) > 0.0;
+    for (int l=0; l<lmax1; ++l) search_surface_valid &= std::isfinite(a0_search.h_view(l));
+    for (int l=0; l<lmpoints; ++l) search_surface_valid &=
+        std::isfinite(ac_search.h_view(l)) && std::isfinite(as_search.h_view(l));
+    for (int a=0; a<3; ++a) search_center[a] = center[a];
+  }
+  ever_published = pin->GetOrAddBoolean("fastflow", "ever_published_" + n_str, false);
   ah_surf_valid = false;
   ah_surf_center[0] = ah_surf_center[1] = ah_surf_center[2] = 0.0;
   ah_surf_rmin = -1.0;
@@ -347,6 +382,15 @@ FastFlow::FastFlow(MeshBlockPack *pmbp, ParameterInput *pin, int n):
   #endif
 
   if (ioproc) {
+    const std::string event_name = pin->GetString("job", "basename")
+                                  + ".ah_events_" + n_str + ".csv";
+    const bool new_events = access(event_name.c_str(), F_OK) != 0;
+    pofile_events = fopen(event_name.c_str(), "a");
+    if (!pofile_events) throw std::runtime_error("Cannot open " + event_name);
+    if (new_events) fprintf(pofile_events,
+        "cycle,legacy_time,state_cycle,state_time,horizon,reason,converged,published,"
+        "seed_valid,streak,failed_searches,x,y,z,area,mass,spin,Jx,Jy,Jz,Px,Py,Pz,"
+        "hrel,hrms,rmin,rmean,lmax,coefficients_a0_ac_as\n");
     // Summary file
     bool new_file = true;
     if (access(ofname_summary.c_str(), F_OK) == 0) {
@@ -483,6 +527,7 @@ FastFlow::~FastFlow() {
   if (ioproc) {
     fclose(pofile_summary);
     fclose(pofile_consumer);
+    if (pofile_events) fclose(pofile_events);
     if (verbose) {
       fclose(pofile_verbose);
     }
@@ -578,9 +623,14 @@ Real FastFlow::LocalCellWidthAtCenter() {
 //! \fn void FastFlow::Find(int iter, Real time)
 //! \brief Search for the horizons
 void FastFlow::Find(int iter, Real time) {
-  published_current = false;
+  published_this_search = false;
+  last_search_cycle = pmbp->pmesh->ncycle;
+  last_search_time = time;
+  search_reason = "inactive";
   if ((time < start_time) || (time > stop_time)) return;
   if (wait_until_punc_are_close && !(PuncAreClose())) return;
+  for (auto &v : ah_prop) v = std::numeric_limits<Real>::quiet_NaN();
+  search_reason = "iteration_limit";
   if (verbose && ioproc) {
     fprintf(pofile_verbose, "time=%.4f, cycle=%d\n", time, iter);
   }
@@ -643,9 +693,7 @@ void FastFlow::Find(int iter, Real time) {
     } else {
       ah_surf_candidate_streak = 0;
     }
-    const bool quality_persist_ok =
-        (ah_surf_candidate_streak >= ah_surf_persist);
-
+    const bool quality_persist_ok = ah_surf_candidate_streak >= ah_surf_persist;
     // Catastrophic-only capability gate. This intentionally does NOT depend on the
     // minimum radius in cells, normalized expansion, or persistence values above. All
     // angular radii must nevertheless be finite and positive; checking every collocation
@@ -718,7 +766,15 @@ void FastFlow::Find(int iter, Real time) {
       }
     }
 
-    published_current = published_this_candidate;
+    published_this_search = published_this_candidate;
+    search_reason = published_this_search ? "accepted" :
+        (!capability_finite_positive ? "invalid_geometry" :
+         !capability_on_grid ? "off_grid" :
+         !association_ok ? "association" :
+         !local_dx_ok || rr_min < resolved_rmin ? "underresolved" :
+         candidate_rmax > ah_surf_rmax_limit ? "radius_bound" :
+         candidate_hrel > ah_surf_hrel_limit ? "residual" :
+         !quality_persist_ok ? "pending_persistence" : "publication_failed");
     if (ioproc) {
       const Real rmin_cells = (Kokkos::isfinite(ah_surf_local_dx)
                                && ah_surf_local_dx > 0.0)
@@ -741,7 +797,16 @@ void FastFlow::Find(int iter, Real time) {
     }
   } else {
     ah_surf_candidate_streak = 0;
+    // A failed attempt does not erase Vista's last quality-passing warm guess.
   }
+  if (published_this_search) {
+    ever_published = true;
+    unpublished_searches = 0;
+    pin->SetBoolean("fastflow", "ever_published_" + std::to_string(nh), true);
+  } else if (ever_published) {
+    ++unpublished_searches;
+  }
+  WriteSearchEvent(time);
 
   // Retain `last_a0` in restart: this serves as primary ini. guess.
   if (ah_found) {
@@ -753,12 +818,24 @@ void FastFlow::Find(int iter, Real time) {
     parname = "ah_found_a0_" + std::to_string(nh);
     pin->SetBoolean("fastflow", parname, ah_found);
   }
-  WriteDiagnostic(time + pmbp->pmesh->dt, pmbp->pmesh->ncycle + 1);
+  WriteDiagnostic(time + pmbp->pmesh->dt,
+                  pmbp->pmesh->ncycle + (pmbp->pmesh->dt > 0.0));
 }
 
 //----------------------------------------------------------------------------------------
 //! \fn void FastFlow::InitialGuess()
 //! \brief Initial guess for spectral coefs of horizon n
+namespace {
+int InvalidSeedRadii(DvceArray1D<Real> radii, int count) {
+  int bad = 0;
+  Kokkos::parallel_reduce("FastFlow_seed_check", Kokkos::RangePolicy<DevExeSpace>(0,count),
+    KOKKOS_LAMBDA(int i, int &n) {
+      if (!Kokkos::isfinite(radii(i)) || radii(i)<=0.0) ++n;
+    }, bad);
+  return bad;
+}
+}
+
 void FastFlow::InitialGuess() {
   // Reset Coefficients to Zero
   Kokkos::deep_copy(a0.h_view, 0.0);
@@ -811,6 +888,9 @@ void FastFlow::InitialGuess() {
 
   // Common/fixed-center horizons require precisely the same full-shape reuse as
   // puncture-centered horizons. A translated shape is only a search seed.
+  if (!use_puncture_massweighted_center && search_surface_valid) {
+    for (int a=0; a<3; ++a) center[a] = search_center[a];
+  }
   if (LoadSearchGuess()) { return; }
 
   // Take a0 either from previous or from input value
@@ -1055,6 +1135,7 @@ void FastFlow::FastFlowLoop() {
         fprintf(pofile_verbose, "Failed, Area not finite\n");
         fflush(pofile_verbose);
       }
+      search_reason = "nonfinite_area";
       failed = true;
       break;
     }
@@ -1064,6 +1145,7 @@ void FastFlow::FastFlowLoop() {
         fprintf(pofile_verbose, "Failed, hmean not finite\n");
         fflush(pofile_verbose);
       }
+      search_reason = "nonfinite_expansion";
       failed = true;
       break;
     }
@@ -1084,6 +1166,7 @@ void FastFlow::FastFlowLoop() {
         fprintf(pofile_verbose, "Failed, hmean > %f\n", hmean_tol);
         fflush(pofile_verbose);
       }
+      search_reason = "expansion_guard";
       failed = true;
       break;
      }
@@ -1103,6 +1186,7 @@ void FastFlow::FastFlowLoop() {
         fprintf(pofile_verbose, "Failed mass < 1e-10\n");
         fflush(pofile_verbose);
       }
+      search_reason = "degenerate_mass";
       failed = true;
       break;
     }
@@ -1118,6 +1202,12 @@ void FastFlow::FastFlowLoop() {
     UpdateFlowSpectralComponents();
   }
 
+  // Always retain the last numerical candidate for the diagnostic event row.
+  ah_prop[harea] = area;
+  ah_prop[hhmean] = hmean;
+  ah_prop[hhrms] = hrms;
+  ah_prop[hminradius] = rr_min;
+  ah_prop[hmeanradius] = meanradius;
   if (ah_found) {
     last_a0 = a0.h_view(0);
 
@@ -1370,40 +1460,50 @@ bool FastFlow::SnapshotSurface() {
 //! ah_surf_valid deliberately remains false until that process independently converges
 //! and passes every current consumer gate.
 void FastFlow::PersistSurfaceWarmStart() {
-  if (!persist_surface_shape || !search_guess_valid) return;
+  if (!persist_surface_shape || !search_surface_valid) return;
   const std::string n_str = std::to_string(nh);
   pin->SetInteger("fastflow", "surface_state_lmax_" + n_str, lmax);
   for (int l = 0; l < lmax1; ++l) {
     pin->SetReal("fastflow", "surface_state_a0_" + n_str + "_" + std::to_string(l),
-                 a0_guess.h_view(l));
+                 a0_search.h_view(l));
   }
   for (int lm = 0; lm < lmpoints; ++lm) {
     pin->SetReal("fastflow", "surface_state_ac_" + n_str + "_" + std::to_string(lm),
-                 ac_guess.h_view(lm));
+                 ac_search.h_view(lm));
     pin->SetReal("fastflow", "surface_state_as_" + n_str + "_" + std::to_string(lm),
-                 as_guess.h_view(lm));
+                 as_search.h_view(lm));
   }
   pin->SetBoolean("fastflow", "surface_state_valid_" + n_str, true);
 }
 
 void FastFlow::CacheSearchGuess() {
-  Kokkos::deep_copy(a0_guess.h_view, a0.h_view);
-  Kokkos::deep_copy(ac_guess.h_view, ac.h_view);
-  Kokkos::deep_copy(as_guess.h_view, as.h_view);
-  search_guess_valid = true;
-  PersistSurfaceWarmStart();
+  SaveSearchState(true);
 }
 
 bool FastFlow::LoadSearchGuess() {
-  if (!reuse_last_surface_shape || !search_guess_valid) { return false; }
-  Kokkos::deep_copy(a0.h_view, a0_guess.h_view);
-  Kokkos::deep_copy(ac.h_view, ac_guess.h_view);
-  Kokkos::deep_copy(as.h_view, as_guess.h_view);
+  if (!reuse_last_surface_shape || !search_surface_valid) { return false; }
+  Kokkos::deep_copy(a0.h_view, a0_search.h_view);
+  Kokkos::deep_copy(ac.h_view, ac_search.h_view);
+  Kokkos::deep_copy(as.h_view, as_search.h_view);
   a0.h_view(0) *= expand_guess;
   a0.template modify<HostMemSpace>(); a0.template sync<DevExeSpace>();
   ac.template modify<HostMemSpace>(); ac.template sync<DevExeSpace>();
   as.template modify<HostMemSpace>(); as.template sync<DevExeSpace>();
-  return true;
+  RadiiFromSphericalHarmonics();
+  if (InvalidSeedRadii(rr, nangles) == 0) {
+    switch (pmbp->pmesh->mb_indcs.ng) {
+      case 2: MetricInterp<2>(); break;
+      case 3: MetricInterp<3>(); break;
+      case 4: MetricInterp<4>(); break;
+    }
+    int noff = 0;
+    if (CurrentSurfaceOnGrid(noff)) { return true; }
+  }
+  SaveSearchState(false);
+  Kokkos::deep_copy(a0.h_view, 0.0);
+  Kokkos::deep_copy(ac.h_view, 0.0);
+  Kokkos::deep_copy(as.h_view, 0.0);
+  return false;
 }
 
 void FastFlow::WriteDiagnostic(Real state_time, int state_cycle) {
@@ -1425,12 +1525,12 @@ void FastFlow::WriteDiagnostic(Real state_time, int state_cycle) {
   // Fields are NaN on failed attempts; ah_prop can otherwise retain stale values.
   const Real bad = std::numeric_limits<Real>::quiet_NaN();
   fprintf(f, "%d,%.17g,%d,%d,%d,%d,%d", state_cycle, state_time, nh,
-          static_cast<int>(ah_found), static_cast<int>(published_current),
-          ah_surf_candidate_streak, static_cast<int>(search_guess_valid));
+          static_cast<int>(ah_found), static_cast<int>(published_this_search),
+          ah_surf_candidate_streak, static_cast<int>(search_surface_valid));
   const int props[] = {hmass,hmirr,hchi,hSx,hSy,hSz,harea,hhrms,hhmean,hminradius};
   for (int p : props) { fprintf(f, ",%.17g", ah_found ? ah_prop[p] : bad); }
   fprintf(f, ",%.17g,%.17g,%.17g,%.17g,%.17g\n",
-          published_current ? ah_surf_rmax : bad,center[0],center[1],center[2],
+          published_this_search ? ah_surf_rmax : bad,center[0],center[1],center[2],
           ah_surf_local_dx);
   fclose(f);
   if (ah_found) {
@@ -1439,7 +1539,7 @@ void FastFlow::WriteDiagnostic(Real state_time, int state_cycle) {
     FILE *coeff=fopen(coeff_name.c_str(),"a");
     if (!coeff) throw std::runtime_error("Cannot write AH coefficients");
     fprintf(coeff,"%d,%.17g,%d,%d",state_cycle,state_time,
-            static_cast<int>(published_current),lmax);
+            static_cast<int>(published_this_search),lmax);
     for(int l=0;l<lmax1;++l) fprintf(coeff,",%.17g",a0.h_view(l));
     for(int k=0;k<lmpoints;++k) fprintf(coeff,",%.17g",ac.h_view(k));
     for(int k=0;k<lmpoints;++k) fprintf(coeff,",%.17g",as.h_view(k));
@@ -1470,7 +1570,7 @@ void FastFlow::WriteDiagnostic(Real state_time, int state_cycle) {
   for (int p=0;p<nangles;++p) {
     if (!havepoint.h_view(p)) { continue; }
     fprintf(q,"%d,%.17g,%d,%d,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g",
-      state_cycle,state_time,static_cast<int>(published_current),p,
+      state_cycle,state_time,static_cast<int>(published_this_search),p,
       gl_grid->polar_pos.h_view(p,0),gl_grid->polar_pos.h_view(p,1),radius(p),rt(p),rp(p),
       gl_grid->int_weights.h_view(p),center[0],center[1],center[2]);
     for (int a=0;a<NSPMETRIC;++a) fprintf(q,",%.17g",metric(a,p));
@@ -1528,7 +1628,7 @@ void FastFlow::RadiiFromSphericalHarmonics() {
   // Step 2: Compute the global minimum.
   rr_min = std::numeric_limits<Real>::infinity();
   Kokkos::parallel_reduce("FastFlow_sphradii",
-  Kokkos::RangePolicy<>(DevExeSpace(), 0, nangles-1),
+  Kokkos::RangePolicy<>(DevExeSpace(), 0, nangles),
   KOKKOS_LAMBDA(const int &p, Real &lmin) {
     lmin = Kokkos::min(lmin, rr_(p));
   }, Kokkos::Min<Real>(rr_min));
@@ -2198,4 +2298,53 @@ bool FastFlow::PuncAreClose() {
   Real const mass = PuncSumMasses();
   Real const maxdist = PuncMaxDistance();
   return (maxdist < merger_distance * mass);
+}
+
+// Independent, fully serialized provisional warm-start state. No consumer flag changes.
+void FastFlow::SaveSearchState(bool valid) {
+  search_surface_valid = valid;
+  const std::string id = std::to_string(nh);
+  if (!valid) last_a0 = -1.0;
+  if (persist_surface_shape) {
+    pin->SetBoolean("fastflow", "search_state_valid_" + id, valid);
+    if (!valid) pin->SetBoolean("fastflow", "surface_state_valid_" + id, false);
+  }
+  if (!valid) return;
+  Kokkos::deep_copy(a0_search.h_view, a0.h_view);
+  Kokkos::deep_copy(ac_search.h_view, ac.h_view);
+  Kokkos::deep_copy(as_search.h_view, as.h_view);
+  for (int a=0; a<3; ++a) search_center[a] = center[a];
+  if (!persist_surface_shape) return;
+  pin->SetInteger("fastflow", "search_state_lmax_" + id, lmax);
+  for (int a=0; a<3; ++a) pin->SetReal("fastflow", "search_state_center_" + id
+                                         + "_" + std::to_string(a), search_center[a]);
+  for (int l=0; l<lmax1; ++l) pin->SetReal("fastflow", "search_state_a0_" + id
+                                         + "_" + std::to_string(l), a0_search.h_view(l));
+  for (int l=0; l<lmpoints; ++l) {
+    pin->SetReal("fastflow", "search_state_ac_" + id + "_" + std::to_string(l), ac_search.h_view(l));
+    pin->SetReal("fastflow", "search_state_as_" + id + "_" + std::to_string(l), as_search.h_view(l));
+  }
+  // Also retain Vista's legacy checkpoint keys for the same provisional shape.
+  PersistSurfaceWarmStart();
+}
+
+void FastFlow::WriteSearchEvent(Real time) {
+  if (!ioproc) return;
+  fprintf(pofile_events, "%d,%.17g,%d,%.17g,%d,%s,%d,%d,%d,%d,%d",
+      pmbp->pmesh->ncycle, time, pmbp->pmesh->ncycle+(pmbp->pmesh->dt > 0), time+pmbp->pmesh->dt,
+      nh, search_reason.c_str(), int(ah_found), int(published_this_search),
+      int(search_surface_valid), ah_surf_candidate_streak, unpublished_searches);
+  for (int a=0; a<3; ++a) fprintf(pofile_events, ",%.17g", center[a]);
+  for (int q : {harea, hmass, hchi, hSx, hSy, hSz, hPx, hPy, hPz})
+    fprintf(pofile_events, ",%.17g", ah_prop[q]);
+  fprintf(pofile_events, ",%.17g,%.17g,%.17g,%.17g,%d,",
+      Kokkos::fabs(ah_prop[hhmean])/ah_prop[harea], ah_prop[hhrms], rr_min,
+      ah_prop[hmeanradius], lmax);
+  if (published_this_search) {
+    for (int l=0; l<lmax1; ++l) fprintf(pofile_events, "%.17g;", a0_surf.h_view(l));
+    for (int l=0; l<lmpoints; ++l) fprintf(pofile_events, "%.17g;", ac_surf.h_view(l));
+    for (int l=0; l<lmpoints; ++l) fprintf(pofile_events, "%.17g;", as_surf.h_view(l));
+  }
+  fprintf(pofile_events, "\n");
+  fflush(pofile_events);
 }
