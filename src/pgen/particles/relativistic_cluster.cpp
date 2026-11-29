@@ -75,6 +75,9 @@
 #include "z4c/z4c_amr.hpp"
 #include "particles/particles.hpp"
 #include "pgen/pgen.hpp"
+#include "pgen/particles/st_sample_input.hpp"
+#include "pgen/particles/st_sampling_history.hpp"
+#include "st_production.hpp"
 
 #if MPI_PARALLEL_ENABLED
 #include <mpi.h>
@@ -1137,9 +1140,19 @@ Real MeanPerturbedRadialUhat(Real y, Real q) {
   return sum/static_cast<Real>(2*nmu_half);
 }
 
+// Normalized proper enclosed-rest-mass derivative, matching the external sample.
+// Keep the historical CDF and default solver path unchanged for archived runs.
+Real ProperRestMassPDF(const ClusterProfile &profile, std::size_t i) {
+  if (i == 0) { return 0.0; }
+  ClusterState state{profile.y[i], profile.v[i], profile.v0[i], profile.h[i]};
+  Real yc = profile.y.front();
+  return EvaluateRHS(profile.x[i], state, yc, (1.0-yc)/3.0).dv0/profile.v0s;
+}
+
 CTTMomentumProfile ConstructCTTMomentumProfile(const ClusterProfile &profile,
                                                 Real total_mass,
-                                                Real radial_mode_u) {
+                                                Real radial_mode_u,
+                                                bool proper_measure = false) {
   CTTMomentumProfile correction;
   std::size_t nprof = profile.x.size();
   correction.a.assign(nprof, 0.0);
@@ -1159,7 +1172,8 @@ CTTMomentumProfile ConstructCTTMomentumProfile(const ClusterProfile &profile,
     Real inv_y_minus_one = std::max(static_cast<Real>(1.0)/profile.y[i] - 1.0,
                                     static_cast<Real>(0.0));
     Real cdf_weight = x*x/profile.y[i]*std::sqrt(inv_y_minus_one);
-    Real dprob_dx = cdf_weight/profile.cdf_normalization;
+    Real dprob_dx = proper_measure ? ProperRestMassPDF(profile, i)
+                                    : cdf_weight/profile.cdf_normalization;
     Real x_areal = x/profile.xs;
     Real q = 0.5*radial_mode_u*(3.0*x_areal - x_areal*x_areal*x_areal);
     Real mean_uhat_r = MeanPerturbedRadialUhat(profile.y[i], q);
@@ -1247,7 +1261,8 @@ struct IncrementalConstraintProfile {
 };
 
 IncrementalConstraintProfile ConstructIncrementalConstraintProfile(
-    const ClusterProfile &profile, Real total_mass, Real radial_mode_u) {
+    const ClusterProfile &profile, Real total_mass, Real radial_mode_u,
+    bool proper_measure = false) {
   constexpr int n_outer = 2048;
   constexpr int max_iterations = 10000;
   constexpr Real relaxation = 0.35;
@@ -1294,7 +1309,8 @@ IncrementalConstraintProfile ConstructIncrementalConstraintProfile(
       Real inv_y_minus_one = std::max(1.0/profile.y[i] - 1.0,
                                       static_cast<Real>(0.0));
       Real cdf_weight = x*x/profile.y[i]*std::sqrt(inv_y_minus_one);
-      Real dprob_dx = cdf_weight/profile.cdf_normalization;
+      Real dprob_dx = proper_measure ? ProperRestMassPDF(profile, i)
+                                    : cdf_weight/profile.cdf_normalization;
       Real denom = 4.0*M_PI*r*r*driso_dx;
       dcoord[i] = (denom > 0.0) ? rest_mass*dprob_dx/denom : 0.0;
     }
@@ -1492,6 +1508,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   // The hook is inert on uniform/static meshes. Adaptive Session-02 decks use the
   // standard Z4c chi/radius criteria, following the proven OS particle-AMR pattern.
   user_ref_func = STRefinementCondition;
+  if (pin->GetOrAddBoolean("problem", "production_diagnostics", false)) {
+    user_step_func = STProductionStep;
+  }
+  if (user_hist) {user_hist_func = STSamplingHistory;}
   auto &indcs = pmy_mesh_->mb_indcs;
 
   if (pmbp->pz4c == nullptr || pmbp->padm == nullptr) {
@@ -1562,6 +1582,21 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
                                               "stratified");
   int bias_seed = pin->GetOrAddInteger("problem", "cluster_bias_seed", 0);
   std::string t0_dump = pin->GetOrAddString("problem", "cluster_t0_dump", "");
+  std::string sampling = pin->GetOrAddString("problem", "cluster_sampling", "random");
+  std::string radial = pin->GetOrAddString("problem", "cluster_radial_measure", "legacy");
+  std::string velocity = pin->GetOrAddString("problem", "cluster_velocity_sampling", "random");
+  std::string sample_path = pin->GetOrAddString("problem", "cluster_sample_file", "");
+  if ((sampling != "random" && sampling != "stratified" && sampling != "cell") ||
+      (radial != "legacy" && radial != "proper") ||
+      (velocity != "random" && velocity != "stratified") ||
+      (sample_path.empty() && (sampling != "random" || radial != "legacy" ||
+                             velocity != "random")) ||
+      (!sample_path.empty() && (lambda_tan != 0.0 || eps_out != 0.0 ||
+         scpd_eps != 0.0 || ((radial_mode_u != 0.0 || solve_momentum_constraint ||
+         solve_hamiltonian_constraint) && radial != "proper")))) {
+    std::cerr << "### FATAL ERROR incompatible ST sampling configuration" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
   if (npart_total <= 0 || yc <= 0.0 || yc >= 1.0 || total_mass <= 0.0 ||
       profile_dx <= 0.0) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
@@ -1645,9 +1680,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   IncrementalConstraintProfile constraint_correction;
   if (solve_hamiltonian_constraint) {
     constraint_correction = ConstructIncrementalConstraintProfile(
-        profile, total_mass, radial_mode_u);
+        profile, total_mass, radial_mode_u, radial == "proper");
   } else if (solve_momentum_constraint) {
-    momentum_correction = ConstructCTTMomentumProfile(profile, total_mass, radial_mode_u);
+    momentum_correction = ConstructCTTMomentumProfile(
+        profile, total_mass, radial_mode_u, radial == "proper");
   }
   // Preserve the historical U=0 initialization bit for bit even when both opt-in solver
   // flags are enabled as a regression test. The incremental solution is exactly zero.
@@ -1663,7 +1699,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   int nham = solve_hamiltonian_constraint
       ? static_cast<int>(constraint_correction.radius.size()) : 1;
   DvceArray1D<Real> ham_radius_d("cluster_ham_radius", nham);
-  DvceArray1D<Real> ham_conf_d("cluster_ham_conformal_a", nham);
+  DvceArray1D<Real> ham_delta_a_d("cluster_ham_delta_a", nham);
   int nscpd = apply_displacement
       ? static_cast<int>(displacement_metric.radius.size()) : 1;
   DvceArray1D<Real> scpd_radius_d("cluster_scpd_radius", nscpd);
@@ -1677,7 +1713,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   auto lapse_h = Kokkos::create_mirror_view(lapse_d);
   auto ctt_a_h = Kokkos::create_mirror_view(ctt_a_d);
   auto ham_radius_h = Kokkos::create_mirror_view(ham_radius_d);
-  auto ham_conf_h = Kokkos::create_mirror_view(ham_conf_d);
+  auto ham_delta_a_h = Kokkos::create_mirror_view(ham_delta_a_d);
   for (int i = 0; i < nprof; ++i) {
     radius_h(i) = total_mass*profile.riso_over_m[i];
     conf_h(i) = profile.conformal_a[i];
@@ -1691,11 +1727,21 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   if (solve_hamiltonian_constraint) {
     for (int i = 0; i < nham; ++i) {
       ham_radius_h(i) = constraint_correction.radius[i];
-      ham_conf_h(i) = constraint_correction.conformal_a[i];
+      // Interpolate only the small correction. Interpolating the full exterior
+      // Schwarzschild background on the coarse logarithmic solver grid introduces
+      // a U-independent metric error and spurious vacuum Hamiltonian residuals.
+      Real background_a;
+      if (i < nprof) {
+        background_a = profile.conformal_a[i];
+      } else {
+        Real q = 0.5*total_mass/constraint_correction.radius[i];
+        background_a = (1.0 + q)*(1.0 + q);
+      }
+      ham_delta_a_h(i) = constraint_correction.conformal_a[i] - background_a;
     }
   } else {
     ham_radius_h(0) = 0.0;
-    ham_conf_h(0) = 1.0;
+    ham_delta_a_h(0) = 0.0;
   }
   if (apply_displacement) {
     for (int i = 0; i < nscpd; ++i) {
@@ -1710,7 +1756,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   }
   Kokkos::deep_copy(ctt_a_d, ctt_a_h);
   Kokkos::deep_copy(ham_radius_d, ham_radius_h);
-  Kokkos::deep_copy(ham_conf_d, ham_conf_h);
+  Kokkos::deep_copy(ham_delta_a_d, ham_delta_a_h);
   Kokkos::deep_copy(scpd_radius_d, scpd_radius_h);
   Kokkos::deep_copy(scpd_conf_d, scpd_conf_h);
   Kokkos::deep_copy(scpd_lapse_d, scpd_lapse_h);
@@ -1787,7 +1833,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
         }
         Real denom = ham_radius_d(hhi) - ham_radius_d(hlo);
         Real frac = (denom > 0.0) ? (riso - ham_radius_d(hlo))/denom : 0.0;
-        conformal_a = ham_conf_d(hlo) + frac*(ham_conf_d(hhi) - ham_conf_d(hlo));
+        conformal_a += ham_delta_a_d(hlo) +
+                       frac*(ham_delta_a_d(hhi) - ham_delta_a_d(hlo));
       } else {
         // This branch lies beyond the 10^6 M solver grid in normal use; the omitted
         // CTT r^-6 source is then negligible compared with the ADM 1/r term.
@@ -1855,6 +1902,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   Real particle_mass = total_mass*profile.rest_mass_over_m/
                        static_cast<Real>(npart_total);
 
+  STSampleInput sample(sample_path, npart_total, seed, total_mass, yc, profile_dx,
+                       sampling, radial, velocity);
+
   // Pass 1 (skipped entirely for eps_out = 0): decide, for every globally unique tag,
   // whether its radial momentum is to be reflected outward.  The decision is a pure
   // function of the tag, so it is identical on every rank and for every decomposition.
@@ -1898,9 +1948,32 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   BiasStats bias;
   std::vector<double> dump;
   bool want_dump = (!t0_dump.empty() && global_variable::my_rank == 0);
-  if (want_dump) { dump.reserve(static_cast<std::size_t>(npart_total)*8); }
+  if (want_dump) { dump.reserve(static_cast<std::size_t>(npart_total)*(sample.Enabled() ? 9 : 8)); }
   for (int tag = 0; tag < npart_total; ++tag) {
     DrawnParticle d = DrawParticle(&generator, &uniform, profile, total_mass, center);
+    Real sampled_mass = particle_mass;
+    if (sample.Enabled()) {
+      auto row = sample.Read(tag);
+      d.px=row[1]; d.py=row[2]; d.pz=row[3];
+      d.ux=row[4]; d.uy=row[5]; d.uz=row[6]; sampled_mass=row[7];
+      Real rx=d.px-center[0], ry=d.py-center[1], rz=d.pz-center[2];
+      d.riso=std::sqrt(rx*rx+ry*ry+rz*rz);
+      if (!(d.riso > 0.0) || d.riso > surface_radius) {
+        std::cerr << "### FATAL ERROR sample radius outside matter support" << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      auto it=std::lower_bound(profile.riso_over_m.begin()+1,
+                               profile.riso_over_m.end(), d.riso/total_mass);
+      std::size_t h=static_cast<std::size_t>(it-profile.riso_over_m.begin());
+      Real f=(d.riso/total_mass-profile.riso_over_m[h-1])/
+               (profile.riso_over_m[h]-profile.riso_over_m[h-1]);
+      d.cdf_index=h;
+      d.cdf_u=profile.cdf[h-1]+f*(profile.cdf[h]-profile.cdf[h-1]);
+      d.ylocal=profile.y[h-1]+f*(profile.y[h]-profile.y[h-1]);
+      d.conf_a=profile.conformal_a[h-1]+f*(profile.conformal_a[h]-profile.conformal_a[h-1]);
+      d.umag=std::sqrt(d.ux*d.ux+d.uy*d.uy+d.uz*d.uz);
+      d.nx=rx/d.riso; d.ny=ry/d.riso; d.nz=rz/d.riso;
+    }
 
     // t=0 bookkeeping of the UNPERTURBED sample
     Real udotn_base = RadialMomentum(d);
@@ -2039,7 +2112,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       speed_after = std::sqrt(phat2/(1.0 + phat2));
     }
     bias.sum_vr += mu*speed_after;
-    Real w = particle_mass/d.conf_a;
+    Real w = sampled_mass/d.conf_a;
     bias.sum_pr += w*udotn;
     bias.p_tot[0] += w*d.ux;
     bias.p_tot[1] += w*d.uy;
@@ -2048,9 +2121,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     Real ly = rz*d.ux - rx*d.uz;
     Real lz = rx*d.uy - ry*d.ux;
     bias.sum_abs_l += std::sqrt(lx*lx + ly*ly + lz*lz);
-    bias.j_tot[0] += particle_mass*lx;
-    bias.j_tot[1] += particle_mass*ly;
-    bias.j_tot[2] += particle_mass*lz;
+    bias.j_tot[0] += sampled_mass*lx;
+    bias.j_tot[1] += sampled_mass*ly;
+    bias.j_tot[2] += sampled_mass*lz;
 
     if (want_dump) {
       dump.push_back(static_cast<double>(tag));
@@ -2061,14 +2134,17 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       dump.push_back(d.ux);
       dump.push_back(d.uy);
       dump.push_back(d.uz);
+      if (sample.Enabled()) {dump.push_back(sampled_mass);}
     }
 
     int m = ppart->FindContainingMeshBlock(d.px, d.py, d.pz);
     if (m >= 0) {
-      stage.Add(d.px, d.py, d.pz, d.ux, d.uy, d.uz, particle_mass,
+      stage.Add(d.px, d.py, d.pz, d.ux, d.uy, d.uz, sampled_mass,
                 pmbp->gids + m, tag);
     }
   }
+
+  sample.Finish(total_mass*profile.rest_mass_over_m);
 
   int npart = static_cast<int>(stage.x.size());
   Kokkos::realloc(ppart->prtcl_rdata, ppart->nrdata, npart);
@@ -2277,8 +2353,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       std::exit(EXIT_FAILURE);
     }
     fh.precision(17);
-    fh << "STMIGP01 npart=" << npart_total << " nfield=8"
-       << " fields=tag,reflected,x,y,z,ux,uy,uz"
+    fh << (sample.Enabled() ? "STMIGP05 npart=" : "STMIGP01 npart=")
+       << npart_total << " nfield=" << (sample.Enabled() ? 9 : 8)
+       << " fields=tag,reflected,x,y,z,ux,uy,uz" << (sample.Enabled() ? ",m0" : "")
        << " yc=" << yc << " lambda_tan=" << lambda_tan
        << " eps_out=" << eps_out << " bias_mode=" << bias_mode
        << " radial_mode_u=" << radial_mode_u << " radial_mode_radius=areal"
