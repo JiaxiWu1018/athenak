@@ -33,6 +33,7 @@
 #include "globals.hpp"
 #include "mesh/mesh.hpp"
 #include "particles.hpp"
+#include "rk_midpoint.hpp"
 #include "boris_utils.hpp"
 #include "lagrange_interp.hpp"
 #include "calc_tetrad.hpp"
@@ -42,6 +43,10 @@
 #include "coordinates/cell_locations.hpp"
 #include "coordinates/coordinates.hpp"
 #include "eos/primitive-solver/geom_math.hpp"
+
+#if MPI_PARALLEL_ENABLED
+#include <mpi.h>
+#endif
 
 namespace particles {
 
@@ -81,7 +86,9 @@ namespace particles {
 //! three orders of magnitude slower than this one -- even on substeps that never took
 //! the fallback. Each kernel must instantiate exactly one operator.
 
-template <int NG, bool TRI>
+// SAME_STAGE may reuse inverse-metric derivatives only for identical Kokkos views.
+// All old/new averaging expressions and all legacy instantiations remain unchanged.
+template <int NG, bool TRI, bool SAME_STAGE = false>
 struct GeodesicPush {
   const Real *x_old, *u_old, *mb_par;
   const int *ncell;
@@ -89,16 +96,24 @@ struct GeodesicPush {
   const int mb;
   const Real dt;
   const bool use_z4c;
+  const int *fixed_stencil;
 
   KOKKOS_INLINE_FUNCTION
   GeodesicPush(const Real x_[3], const Real u_[3], const int mb_, const Real mb_par_[9],
                const int ncell_[3], const Real dt_,
                const DvceArray5D<Real>& adm_old_, const DvceArray5D<Real>& adm_new_,
                const bool use_z4c_,
-               const DvceArray5D<Real>& z4c_old_, const DvceArray5D<Real>& z4c_new_)
+               const DvceArray5D<Real>& z4c_old_, const DvceArray5D<Real>& z4c_new_,
+               const int *fixed_stencil_ = nullptr)
     : x_old(x_), u_old(u_), mb_par(mb_par_), ncell(ncell_),
       adm_old(adm_old_), adm_new(adm_new_), z4c_old(z4c_old_), z4c_new(z4c_new_),
-      mb(mb_), dt(dt_), use_z4c(use_z4c_) {}
+      mb(mb_), dt(dt_), use_z4c(use_z4c_), fixed_stencil(fixed_stencil_) {
+    if constexpr (SAME_STAGE) {
+      if (!(adm_old_ == adm_new_) || !(z4c_old_ == z4c_new_)) {
+        Kokkos::abort("Same-stage geodesic evaluation requires identical field views");
+      }
+    }
+  }
 
   //! The only place the interpolation operator enters. The discarded branch is not
   //! instantiated, so <NG,false> carries no trilinear code and generates exactly what the
@@ -131,7 +146,11 @@ struct GeodesicPush {
       u_mid[i] = 0.5 * (uin[i] + u_old[i]);   // u_mid = u_old for the Euler step
     }
     int interp_indcs[4] = {mb, -1, -1, -1};
-    SetInterpIndices(x_mid, mb_par, ncell, interp_indcs);
+    if (fixed_stencil != nullptr) {
+      for (int a = 1; a < 4; ++a) {interp_indcs[a] = fixed_stencil[a];}
+    } else {
+      SetInterpIndices(x_mid, mb_par, ncell, interp_indcs);
+    }
     Real Lx[8] = {0.0}, Ly[8] = {0.0}, Lz[8] = {0.0};
     Real dLx[8] = {0.0}, dLy[8] = {0.0}, dLz[8] = {0.0};
     if constexpr (TRI) {
@@ -279,12 +298,21 @@ struct GeodesicPush {
            interp_indcs, Lx, dLy, Lz, dg3u_old[1]);
     Interp(adm_old, adm::ADM::I_ADM_GXX,
            interp_indcs, Lx, Ly, dLz, dg3u_old[2]);
-    Interp(adm_new, adm::ADM::I_ADM_GXX,
-           interp_indcs, dLx, Ly, Lz, dg3u_new[0]);
-    Interp(adm_new, adm::ADM::I_ADM_GXX,
-           interp_indcs, Lx, dLy, Lz, dg3u_new[1]);
-    Interp(adm_new, adm::ADM::I_ADM_GXX,
-           interp_indcs, Lx, Ly, dLz, dg3u_new[2]);
+    if constexpr (SAME_STAGE) {
+      // Both arguments are the exact same immutable stage view (guarded above).
+      // These deterministic interpolations have identical nodes and weights, so
+      // reuse their results without changing the averaging expressions below.
+      for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 6; ++j) {dg3u_new[i][j] = dg3u_old[i][j];}
+      }
+    } else {
+      Interp(adm_new, adm::ADM::I_ADM_GXX,
+             interp_indcs, dLx, Ly, Lz, dg3u_new[0]);
+      Interp(adm_new, adm::ADM::I_ADM_GXX,
+             interp_indcs, Lx, dLy, Lz, dg3u_new[1]);
+      Interp(adm_new, adm::ADM::I_ADM_GXX,
+             interp_indcs, Lx, Ly, dLz, dg3u_new[2]);
+    }
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 6; ++j) {
         dg3u[i][j] = 0.5 * (dg3u_old[i][j] + dg3u_new[i][j]);
@@ -1074,5 +1102,121 @@ void Particles::GRBorisRetry() {
   });
   return;
 }
+
+
+// The experimental coupling evaluates both Euler and midpoint G against one live
+// stage geometry. Passing that geometry as both time arguments prevents old/new
+// averaging; the particle midpoint still moves inside every implicit iteration.
+template <int NGHOST>
+void Particles::RKParticleSolve(bool predictor) {
+  auto &indcs = pmy_pack->pmesh->mb_indcs;
+  auto size = pmy_pack->pmb->mb_size;
+  auto pi = prtcl_idata;
+  auto pr = prtcl_rdata;
+  auto prediction = rk_prediction;
+  auto result = predictor ? rk_prediction : rk_endpoint;
+  auto metric = pmy_pack->padm->u_adm;
+  auto geometry = pmy_pack->pz4c->u0;
+  const int gids = pmy_pack->gids;
+  const Real dt = pmy_pack->pmesh->dt;
+  const Real tolerance = midpoint_tolerance;
+  const int max_iterations = midpoint_max_iterations;
+  const bool fixed_nodes = midpoint_fixed_stencil;
+  int failed = 0, most_iterations = 0;
+  DvceArray1D<int> failure_samples("rk_failure_samples", 1);
+  Kokkos::deep_copy(failure_samples, 0);
+  Real worst_residual = 0.0;
+  Kokkos::parallel_reduce("rk_particle_solve",
+    Kokkos::RangePolicy<>(DevExeSpace(), 0, nprtcl_thispack),
+    KOKKOS_LAMBDA(int p, int &bad, int &niter_max, Real &res_max) {
+      const int mb = pi(PGID,p)-gids;
+      const auto sz = size.d_view(mb);
+      const Real grid[9] = {sz.x1min, sz.x1max, sz.dx1,
+                           sz.x2min, sz.x2max, sz.dx2,
+                           sz.x3min, sz.x3max, sz.dx3};
+      const Real dx[3] = {sz.dx1, sz.dx2, sz.dx3};
+      const int nc[3] = {indcs.nx1, indcs.nx2, indcs.nx3};
+      Real x0[3], u0[3], x[3], u[3];
+      for (int a = 0; a < 3; ++a) {
+        x0[a] = pr(IPX+2*a,p);
+        u0[a] = pr(IPVX+2*a,p);
+        x[a] = predictor ? x0[a] : prediction(IPX+2*a,p);
+        u[a] = predictor ? u0[a] : prediction(IPVX+2*a,p);
+      }
+      // Choose nodes once from the stage-1 Euler prediction. The live U_B field
+      // and interpolation weights/derivatives are still evaluated at each iterate.
+      // Validate before converting predicted coordinates to integer stencil indices.
+      int fixed_ids[4] = {mb, 0, 0, 0};
+      bool initial_ok = true;
+      if (!predictor && fixed_nodes) {
+        Real predicted_mid[3];
+        for (int a = 0; a < 3; ++a) {
+          initial_ok = initial_ok && std::isfinite(x[a]) && std::isfinite(u[a]) &&
+                       fabs(x[a]-x0[a]) <= dx[a];
+          predicted_mid[a] = 0.5*(x0[a]+x[a]);
+        }
+        if (initial_ok) {SetInterpIndices(predicted_mid, grid, nc, fixed_ids);}
+      }
+      const int *nodes = (!predictor && fixed_nodes && initial_ok) ? fixed_ids : nullptr;
+      GeodesicPush<NGHOST, false, true> f(x0, u0, mb, grid, nc, dt,
+                                   metric, metric, true, geometry, geometry, nodes);
+      int iterations = 0;
+      Real residual = 0.0;
+      bool ok;
+      if (predictor) {
+        ok = f(x0, u0, x, u, true);
+      } else {
+        ok = initial_ok && RKMidpointSolve(f, x0, u0, dx, x, u, tolerance, max_iterations,
+                             iterations, residual);
+      }
+      for (int a = 0; a < 3; ++a) {
+        if (!std::isfinite(x[a]) || !std::isfinite(u[a]) ||
+            fabs(x[a]-x0[a]) > dx[a]) {ok = false;}
+      }
+      if (!ok) {
+        ++bad;
+        // Bounded diagnostics only. Never accept a fallback or a failed solve.
+        if (Kokkos::atomic_fetch_add(&failure_samples(0), 1) < 4) {
+          printf("[rk3-failure] tag=%d gid=%d iter=%d residual=%.17g fixed_nodes=%d\n",
+                 pi(PTAG,p), pi(PGID,p), iterations, residual, fixed_nodes);
+        }
+      } else {
+        for (int a = 0; a < 3; ++a) {
+          result(IPX+2*a,p) = x[a];
+          result(IPVX+2*a,p) = u[a];
+        }
+      }
+      niter_max = (iterations > niter_max) ? iterations : niter_max;
+      res_max = fmax(res_max, residual);
+    }, Kokkos::Sum<int>(failed), Kokkos::Max<int>(most_iterations),
+       Kokkos::Max<Real>(worst_residual));
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, &most_iterations, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, &worst_residual, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+#endif
+  most_iterations = std::max(0, most_iterations);
+  worst_residual = fmax(0.0, worst_residual);
+  if (global_variable::my_rank == 0) {
+    std::cout << "[rk3-particles] cycle=" << pmy_pack->pmesh->ncycle
+              << " stage=" << (predictor ? 1 : 3) << " dt=" << dt
+              << " max_iter=" << most_iterations << " max_residual=" << worst_residual
+              << " failed=" << failed
+              << " stencil=" << (fixed_nodes ? "predicted_fixed" : "moving")
+              << " fallback=none" << std::endl;
+  }
+  if (failed != 0) {
+    std::cerr << "### FATAL ERROR rk3_predictor particle solve failed; no fallback "
+              << "or endpoint commit performed." << std::endl;
+#if MPI_PARALLEL_ENABLED
+    MPI_Abort(MPI_COMM_WORLD, 1);
+#endif
+    std::exit(EXIT_FAILURE);
+  }
+}
+
+template void Particles::RKParticleSolve<2>(bool predictor);
+template void Particles::RKParticleSolve<3>(bool predictor);
+template void Particles::RKParticleSolve<4>(bool predictor);
 
 } // namespace particles
